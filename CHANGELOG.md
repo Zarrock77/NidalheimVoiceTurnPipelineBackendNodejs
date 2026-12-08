@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- `@deepgram/sdk` upgraded from v3 to v5 (#24). `DeepgramStreamingSTT` keeps the same API and
+  callbacks; the SDK's own reconnect is disabled so `VoiceTurnSession` still owns reopening the stream.
+
 ### Added
 - `CartesiaStreamingTTS.setEmotion()`: optional per-utterance emotion sent as Cartesia's
   `generation_config.emotion`, limited to the six documented emotions (`CARTESIA_EMOTIONS`,
