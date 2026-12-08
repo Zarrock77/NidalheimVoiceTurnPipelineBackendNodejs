@@ -1,6 +1,9 @@
-import { createClient, LiveTranscriptionEvents } from "@deepgram/sdk";
-import type { ListenLiveClient, LiveSchema } from "@deepgram/sdk";
+import { DeepgramClient } from "@deepgram/sdk";
 import type { FinalTranscriptInfo } from "./types.js";
+
+type ListenSocket = Awaited<ReturnType<DeepgramClient["listen"]["v1"]["connect"]>>;
+type ListenConnectArgs = Parameters<DeepgramClient["listen"]["v1"]["connect"]>[0];
+const WS_OPEN = 1;
 
 export type { FinalTranscriptInfo };
 
@@ -26,12 +29,12 @@ interface DeepgramTranscriptEvent {
 }
 
 export class DeepgramStreamingSTT {
-  private readonly client: ReturnType<typeof createClient>;
+  private readonly client: DeepgramClient;
   private language: string;
   sampleRate: number;
   private readonly endpointingMs: number;
   private readonly utteranceEndMs: number;
-  private live: ListenLiveClient | null = null;
+  private live: ListenSocket | null = null;
   private sentBytes = 0;
   private processedSeconds = 0;
   private readonly seenResults = new Set<string>();
@@ -55,7 +58,7 @@ export class DeepgramStreamingSTT {
     }: DeepgramStreamingSTTOptions = {},
   ) {
     if (!apiKey) throw new Error("DeepgramStreamingSTT: missing apiKey");
-    this.client = createClient(apiKey);
+    this.client = new DeepgramClient({ apiKey });
     this.language = language;
     this.sampleRate = sampleRate;
     this.endpointingMs = endpointingMs;
@@ -67,34 +70,33 @@ export class DeepgramStreamingSTT {
     this.processedSeconds = 0;
     this.seenResults.clear();
     this.seenSegments.clear();
-    const liveOptions: LiveSchema = {
+    const liveOptions: ListenConnectArgs = {
       model: "nova-3",
       language: this.language,
       encoding: "linear16",
       sample_rate: this.sampleRate,
       channels: 1,
-      smart_format: true,
-      interim_results: true,
+      smart_format: "true",
+      interim_results: "true",
       endpointing: this.endpointingMs,
       utterance_end_ms: this.utteranceEndMs,
+      reconnectAttempts: 0,
     };
-    this.live = this.client.listen.live(liveOptions);
-    const live = this.live;
+    const live = await this.client.listen.v1.connect(liveOptions);
+    this.live = live;
+    let opened = false;
 
-    await new Promise<void>((resolve, reject) => {
-      const to = setTimeout(() => reject(new Error("deepgram open timeout")), 8000);
-      live.on(LiveTranscriptionEvents.Open, () => { clearTimeout(to); resolve(); });
-      live.on(LiveTranscriptionEvents.Error, (err: Error) => { clearTimeout(to); reject(err); });
-    });
-
-    live.on(LiveTranscriptionEvents.Error, (err: Error) => {
-      if (this.live !== live) return;
+    live.on("error", (err) => {
+      if (this.live !== live || !opened) return;
       console.error("[deepgram error]", err);
       this.onError(err);
     });
 
-    live.on(LiveTranscriptionEvents.Transcript, (event: DeepgramTranscriptEvent) => {
+    live.on("message", (message) => {
       if (this.live !== live) return;
+      if (message.type === "UtteranceEnd") { this.onUtteranceEnd(); return; }
+      if (message.type !== "Results") return;
+      const event = message as DeepgramTranscriptEvent;
       let text = event?.channel?.alternatives?.[0]?.transcript ?? "";
       if (event.is_final) {
         // Empty final results still carry completion of the audio stream.
@@ -119,26 +121,35 @@ export class DeepgramStreamingSTT {
       }
     });
 
-    live.on(LiveTranscriptionEvents.UtteranceEnd, () => {
-      if (this.live !== live) return;
-      this.onUtteranceEnd();
-    });
+    live.connect();
+    let to: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        live.waitForOpen(),
+        new Promise<never>((_, reject) => {
+          to = setTimeout(() => reject(new Error("deepgram open timeout")), 8000);
+        }),
+      ]);
+      opened = true;
+    } catch (err) {
+      if (this.live === live) this.live = null;
+      live.close();
+      throw err;
+    } finally {
+      clearTimeout(to);
+    }
   }
 
   sendAudio(pcm16Buffer: Buffer): void {
-    if (!this.live) return;
-    const maybeReady = (this.live as unknown as { getReadyState?: () => number }).getReadyState;
-    if (typeof maybeReady === "function" && maybeReady.call(this.live) !== 1) return;
-    // Deepgram's TS `send` signature wants ArrayBuffer/Blob; at runtime it
-    // accepts Node Buffers (which are Uint8Arrays). Cast through unknown.
-    (this.live as unknown as { send: (data: unknown) => void }).send(pcm16Buffer);
+    if (!this.live || this.live.readyState !== WS_OPEN) return;
+    this.live.sendMedia(pcm16Buffer);
     this.sentBytes += pcm16Buffer.length;
   }
 
   finalize(): boolean {
-    if (!this.live || this.live.getReadyState() !== 1) return false;
+    if (!this.live || this.live.readyState !== WS_OPEN) return false;
     try {
-      this.live.send(JSON.stringify({ type: "Finalize" }));
+      this.live.sendFinalize({ type: "Finalize" });
       return true;
     } catch { return false; }
   }
@@ -146,14 +157,15 @@ export class DeepgramStreamingSTT {
   keepAlive(): void {
     if (!this.live) return;
     try {
-      this.live.send(JSON.stringify({ type: "KeepAlive" }));
+      this.live.sendKeepAlive({ type: "KeepAlive" });
     } catch { /* ignore */ }
   }
 
   close(): void {
     if (!this.live) return;
     try {
-      (this.live as unknown as { finish?: () => void; requestClose?: () => void }).finish?.();
+      if (this.live.readyState === WS_OPEN) this.live.sendCloseStream({ type: "CloseStream" });
+      this.live.close();
     } catch { /* ignore */ }
     this.live = null;
   }
