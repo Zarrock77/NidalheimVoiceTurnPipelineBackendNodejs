@@ -7,6 +7,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Governance: the maintenance status after the EIP (limited scope, until 31 August 2027).
 - `CartesiaStreamingTTS.setEmotion()`: optional per-utterance emotion sent as Cartesia's
   `generation_config.emotion`, limited to the six documented emotions (`CARTESIA_EMOTIONS`,
   `normaliseEmotion()` exported); an unknown value is dropped. Nothing changes when no emotion is set.
